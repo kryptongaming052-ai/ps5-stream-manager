@@ -1,7 +1,7 @@
 """PS5 Stream Manager - Stage 2: game library + one-tap Apply."""
-import os, io, json, time
+import os, io, json, time, hmac, hashlib
 from functools import wraps
-from datetime import timedelta
+from datetime import timedelta, datetime, timezone
 from flask import Flask, session, redirect, request, jsonify, render_template_string, Response
 from cryptography.fernet import Fernet
 from google_auth_oauthlib.flow import Flow
@@ -31,6 +31,12 @@ create table if not exists thumbs(game_id int references games(id) on delete cas
   data bytea not null, primary key(game_id, part));
 create table if not exists processed(video_id text primary key, game_id int references games(id) on delete cascade,
   label text, at timestamptz default now());
+create table if not exists ps5(id int primary key default 1, status jsonb, key_hash text, seen timestamptz,
+  viewed timestamptz, cmd_id bigint not null default 0, cmd text, body jsonb, cmd_at timestamptz,
+  ack bigint, ok boolean, msg text);
+insert into ps5(id) values(1) on conflict do nothing;
+create table if not exists live(id int primary key default 1, video_id text, game_id int references games(id) on delete cascade,
+  part int, final boolean);
 """
 _ready = False
 
@@ -189,6 +195,134 @@ def apply():
         msg = "Session expired, sign in again" if "invalid_grant" in repr(e) or "RefreshError" in repr(e) else repr(e)
         return jsonify(ok=False, steps=steps, error=msg)
 
+# ---------- PS5 remote ----------
+DEVICE_TOKEN = os.environ["DEVICE_TOKEN"]
+CMDS = {"start": ("/api/stream/start", {}), "stop": ("/api/stream/stop", {}), "brb": ("/api/brb", {"on": True}),
+        "game": ("/api/scenes/show", {"id": ""}), "mute": ("/api/mic/mute", {"mute": True}),
+        "unmute": ("/api/mic/mute", {"mute": False})}
+
+def ps5():
+    return q("select *, coalesce(seen > now() - interval '30 seconds', false) online from ps5 where id=1", (), "one")
+
+@app.post("/device/poll")
+def poll():
+    if not hmac.compare_digest(request.headers.get("Authorization", "").encode(), f"Bearer {DEVICE_TOKEN}".encode()):
+        return jsonify(error="no"), 403
+    d = request.get_json(silent=True) or {}
+    q("update ps5 set status=%s, key_hash=%s, seen=now(), ack=%s, ok=%s, msg=%s where id=1",
+      (json.dumps(d.get("status")), d.get("key_hash"), int(d.get("ack") or 0), d.get("ok"), d.get("msg")))
+    # a command is handed out once, and never if it is older than 20 seconds
+    c = q("with c as (select cmd_id, cmd, body from ps5 where id=1 and cmd is not null "
+          "and cmd_at > now() - interval '20 seconds' for update) "
+          "update ps5 set cmd=null from c where ps5.id=1 returning c.*", (), "one")
+    active = q("select coalesce(viewed > now() - interval '60 seconds', false) a from ps5", (), "one")["a"]
+    out = {"wait": 2 if active else 10}
+    if c: out.update(id=c["cmd_id"], cmd=c["cmd"], body=c["body"])
+    return jsonify(out)
+
+def send(name):
+    path, body = CMDS[name]
+    q("update ps5 set cmd_id=%s, cmd=%s, body=%s, cmd_at=now(), viewed=now() where id=1",
+      (int(time.time() * 1000), path, json.dumps(body)))
+
+@app.post("/api/cmd")
+@need
+def cmd():
+    name = (request.json or {}).get("cmd")
+    p = ps5()
+    if name not in CMDS or not p["online"]: return jsonify(ok=False, error="PS5 is offline")
+    if name == "start" and not q("select 1 from live where video_id not in (select video_id from processed)", (), "one"):
+        return jsonify(ok=False, error="Create the live first")
+    send(name)
+    return jsonify(ok=True)
+
+def count_if_live():
+    l = q("select l.*, g.name from live l join games g on g.id=l.game_id", (), "one")
+    if not l or q("select 1 from processed where video_id=%s", (l["video_id"],), "one"): return l, bool(l)
+    st = (ps5()["status"] or {}).get("stream", {})
+    if not st.get("connected"): return l, False
+    r = yt().liveBroadcasts().list(part="status", id=l["video_id"]).execute().get("items")
+    if not r or r[0]["status"]["lifeCycleStatus"] not in ("live", "complete"): return l, False
+    label = "Final Part" if l["final"] else f"Part-{l['part']}"
+    q("insert into processed(video_id,game_id,label) values(%s,%s,%s) on conflict do nothing",
+      (l["video_id"], l["game_id"], label))
+    if not l["final"]:
+        q("update games set last_done=%s, next_part=%s where id=%s", (l["part"], l["part"] + 1, l["game_id"]))
+    return l, True
+
+@app.get("/api/state")
+@need
+def state():
+    q("update ps5 set viewed=now() where id=1")
+    try: l, on_air = count_if_live()
+    except Exception: l, on_air = q("select l.*, g.name from live l join games g on g.id=l.game_id", (), "one"), False
+    p = ps5(); s = p["status"] or {}
+    return jsonify(online=p["online"], stream=s.get("stream", {}), msg=p["msg"], ack=p["ack"], on_air=on_air,
+                   live={"name": l["name"], "part": "Final Part" if l["final"] else f"Part-{l['part']}",
+                         "id": l["video_id"]} if l else None)
+
+@app.post("/api/create")
+@need
+def create():
+    d, steps, new_id = request.json or {}, [], None
+    def S(name, fn):
+        try: r = fn()
+        except HttpError as e:
+            steps.append({"name": name, "ok": False}); raise Fail(f"{name} failed ({yerr(e)})")
+        steps.append({"name": name, "ok": True}); return r
+    try:
+        g = q("select * from games where id=%s", (int(d.get("id", 0)),), "one")
+        if not g: raise Fail("Game not found")
+        p = ps5()
+        if not p["online"]: raise Fail("PS5 is offline. Run the ELF first.")
+        if (p["status"] or {}).get("stream", {}).get("running"): raise Fail("Stop the current stream first")
+        final = bool(d.get("final")); n = int(d.get("part") or g["next_part"])
+        part, label = ("final", "Final Part") if final else (str(n), f"Part-{n}")
+        row = q("select data from thumbs where game_id=%s and part=%s", (g["id"], part), "one")
+        if not row: raise Fail(f"No thumbnail saved for {label}")
+        privacy = d.get("privacy") if d.get("privacy") in ("public", "unlisted", "private") else "private"
+        y, title = yt(), mk_title(g["name"], n, final)
+        def find_stream():
+            tok = None
+            while True:
+                r = y.liveStreams().list(part="id,cdn", mine=True, maxResults=50, pageToken=tok).execute()
+                for s in r.get("items", []):
+                    key = s["cdn"]["ingestionInfo"]["streamName"]
+                    if hashlib.sha256(key.encode()).hexdigest() == p["key_hash"]: return s["id"]
+                tok = r.get("nextPageToken")
+                if not tok: raise Fail("The stream key saved on the PS5 does not belong to this YouTube channel")
+        sid = S("Match PS5 stream key", find_stream)
+        # remove an earlier live that never started, so the wrong one cannot auto-start
+        old = q("select video_id from live", (), "one")
+        if old:
+            def drop():
+                r = y.liveBroadcasts().list(part="status", id=old["video_id"]).execute().get("items")
+                if r and r[0]["status"]["lifeCycleStatus"] in ("created", "ready"):
+                    y.liveBroadcasts().delete(id=old["video_id"]).execute()
+            S("Clear previous unused live", drop)
+            q("delete from live")
+        start = (datetime.now(timezone.utc) + timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        new_id = S("Create livestream", lambda: y.liveBroadcasts().insert(part="snippet,status,contentDetails", body={
+            "snippet": {"title": title, "scheduledStartTime": start},
+            "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False},
+            "contentDetails": {"enableAutoStart": True, "enableAutoStop": True,
+                               "monitorStream": {"enableMonitorStream": False}}}).execute())["id"]
+        S("Link to PS5", lambda: y.liveBroadcasts().bind(part="id", id=new_id, streamId=sid).execute())
+        q("insert into live(id,video_id,game_id,part,final) values(1,%s,%s,%s,%s)", (new_id, g["id"], n, final))
+        S("Set Gaming category", lambda: y.videos().update(part="snippet", body={"id": new_id, "snippet": {
+            "title": title, "categoryId": "20"}}).execute())
+        S("Upload thumbnail", lambda: y.thumbnails().set(videoId=new_id, media_body=MediaIoBaseUpload(
+            io.BytesIO(bytes(row["data"])), mimetype="image/jpeg")).execute())
+        pid = S("Find or create playlist", lambda: get_playlist(y, g))
+        S("Add to playlist", lambda: add_item(y, pid, new_id))
+        q("update games set playlist_id=%s where id=%s", (pid, g["id"]))
+        return jsonify(ok=True, steps=steps, message=f"Ready: {title}. Press Start stream.")
+    except Fail as e:
+        return jsonify(ok=False, steps=steps, error=str(e))
+    except Exception as e:
+        msg = "Session expired, sign in again" if "invalid_grant" in repr(e) or "RefreshError" in repr(e) else repr(e)
+        return jsonify(ok=False, steps=steps, error=msg)
+
 # ---------- games API ----------
 @app.post("/api/games")
 @need
@@ -326,7 +460,14 @@ GAME = r"""<a class=s href=/games>← Games</a><h1>{{game.name}}</h1>
 <img id=im class=pv><p id=ti><b></b></p><p id=w class=warn></p>
 <label><input type=checkbox id=fin onchange=upd()> This is the final part</label>
 <label>Part number <input type=number id=pn min=1 value={{game.next_part}} oninput=upd()></label>
-<button id=ap onclick=go()>Start / Apply</button><ul id=st></ul>
+<select id=pv style="width:100%;padding:12px;border-radius:10px;background:#181b25;color:#fff"><option value=public>Public</option><option value=unlisted>Unlisted</option><option value=private>Private</option></select>
+<button id=cr onclick="create()">Create live</button><ul id=st></ul>
+<p id=ps class=s>Checking PS5…</p>
+<button onclick="send('start')">Start stream</button>
+<div class=row><button class=b2 onclick="send('brb')">Be right back</button><button class=b2 onclick="send('game')">Game</button></div>
+<div class=row><button class=b2 onclick="send('mute')">Mute mic</button><button class=b2 onclick="send('unmute')">Unmute</button></div>
+<button class=del onclick="confirm('Stop the stream?')&&send('stop')">Stop stream</button>
+<button class=b2 id=ap onclick=go()>Apply to an already running live (old way)</button>
 <a class=b2 href=/new?id={{game.id}}>Add / replace thumbnails</a>
 <button class=del onclick=del()>Delete game</button>
 <script>
@@ -336,6 +477,14 @@ function upd(){const m=mk();ti.textContent=m.t;im.src='/thumb/'+ID+'/'+m.p}
 im.onerror=()=>{im.style.visibility='hidden';w.textContent='⚠ No thumbnail saved for this part'};
 im.onload=()=>{im.style.visibility='visible';w.textContent=''};
 upd();
+function list(j){st.innerHTML='';for(const x of [...(j.steps||[]).map(s=>(s.ok?'✓ ':'✗ ')+s.name),j.ok?j.message:'⚠ '+j.error]){const li=document.createElement('li');li.textContent=x;st.appendChild(li)}}
+async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});try{return await r.json()}catch(e){return{ok:false,error:'Server error '+r.status}}}
+async function create(){cr.disabled=true;st.textContent='Creating…';list(await post('/api/create',{id:ID,final:fin.checked,part:+pn.value||null,privacy:pv.value}));cr.disabled=false}
+async function send(c){const j=await post('/api/cmd',{cmd:c});ps.textContent=j.ok?'Sent to PS5…':'⚠ '+j.error}
+async function tick(){try{const j=await(await fetch('/api/state')).json(),s=j.stream;
+ ps.textContent=(!j.online?'PS5 offline':j.on_air&&s.running?'🔴 LIVE':s.running?'Starting…':'PS5 ready')+(j.live?' · '+j.live.name+' '+j.live.part:'')+(j.msg?' · '+j.msg:'')+(s.last_error?' · '+s.last_error:'')}catch(e){}
+ setTimeout(tick,3000)}
+tick();
 async function go(){ap.disabled=true;st.innerHTML='';
  const r=await fetch('/api/apply',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:ID,final:fin.checked,part:+pn.value||null})});
  let j;try{j=await r.json()}catch(e){j={ok:false,error:'Server error '+r.status}}
