@@ -249,7 +249,7 @@ def create():
         new_id = S("Create livestream", lambda: y.liveBroadcasts().insert(part="snippet,status,contentDetails", body={
             "snippet": {"title": title, "scheduledStartTime": start},
             "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False},
-            "contentDetails": {"enableAutoStart": True, "enableAutoStop": True,
+            "contentDetails": {"enableAutoStart": True, "enableAutoStop": True, "latencyPreference": "low",
                                "monitorStream": {"enableMonitorStream": False}}}).execute())["id"]
         S("Link to PS5", lambda: y.liveBroadcasts().bind(part="id", id=new_id, streamId=sid).execute())
         q("insert into live(id,video_id,game_id,part,final) values(1,%s,%s,%s,%s)", (new_id, g["id"], n, final))
